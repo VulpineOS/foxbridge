@@ -55,6 +55,14 @@ type Bridge struct {
 	deterministicMu      sync.RWMutex
 	deterministicScript  string
 	deterministicApplied map[string]bool // cdpSessionID → script installed
+	// fetchPatterns holds the URL patterns requested via Fetch.enable per CDP
+	// session ("" = browser-level). Requests that do NOT match any pattern are
+	// auto-continued instead of paused — Chrome semantics. Without this,
+	// Fetch.enable(patterns=[...]) pauses EVERY request (foxbridge passed only
+	// {enabled:true} to Juggler), stalling navigation forever for clients like
+	// the Hermes dialog-bridge supervisor that scope interception to one URL.
+	fetchPatternsMu sync.RWMutex
+	fetchPatterns   map[string][]string // cdpSessionID → urlPattern globs
 }
 
 func (b *Bridge) cdpBrowserContextID(id string) string {
@@ -98,6 +106,7 @@ func New(b backend.Backend, sessions *cdp.SessionManager, server *cdp.Server, is
 		pdfStreams:           make(map[string]string),
 		pendingContextClear:  make(map[string]bool),
 		deterministicApplied: make(map[string]bool),
+		fetchPatterns:        make(map[string][]string),
 	}
 }
 

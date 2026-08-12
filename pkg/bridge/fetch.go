@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strings"
 
 	"github.com/VulpineOS/foxbridge/pkg/cdp"
 )
@@ -18,6 +20,26 @@ func (b *Bridge) handleFetch(conn *cdp.Connection, msg *cdp.Message) (json.RawMe
 		if msg.Params != nil {
 			json.Unmarshal(msg.Params, &params)
 		}
+
+		// Chrome semantics: remember the urlPatterns for this CDP session so the
+		// Browser.requestIntercepted handler can auto-continue requests that do not
+		// match any pattern instead of pausing every request.
+		var patterns []string
+		for _, p := range params.Patterns {
+			var entry struct {
+				URLPattern string `json:"urlPattern"`
+			}
+			json.Unmarshal(p, &entry)
+			if entry.URLPattern != "" {
+				patterns = append(patterns, entry.URLPattern)
+			}
+		}
+		if len(patterns) == 0 {
+			patterns = nil // no patterns = intercept everything (current behavior)
+		}
+		b.fetchPatternsMu.Lock()
+		b.fetchPatterns[msg.SessionID] = patterns
+		b.fetchPatternsMu.Unlock()
 
 		jugglerParams := map[string]interface{}{
 			"enabled": true,
@@ -35,6 +57,10 @@ func (b *Bridge) handleFetch(conn *cdp.Connection, msg *cdp.Message) (json.RawMe
 		return json.RawMessage(`{}`), nil
 
 	case "Fetch.disable":
+		b.fetchPatternsMu.Lock()
+		delete(b.fetchPatterns, msg.SessionID)
+		b.fetchPatternsMu.Unlock()
+
 		jugglerParams := map[string]interface{}{
 			"enabled": false,
 		}
@@ -350,4 +376,18 @@ func httpStatusText(code int) string {
 	default:
 		return "OK"
 	}
+}
+
+// globMatch reports whether url matches pattern, where '*' matches any
+// sequence of characters. Matching is case-insensitive and anchored to the
+// full URL, mirroring Chrome's Fetch.enable urlPattern semantics.
+func globMatch(pattern, url string) bool {
+	re := regexp.QuoteMeta(pattern)
+	re = strings.ReplaceAll(re, `\*`, ".*")
+	re = "^" + re + "$"
+	matched, err := regexp.MatchString("(?i)"+re, url)
+	if err != nil {
+		return false
+	}
+	return matched
 }

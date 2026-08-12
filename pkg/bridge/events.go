@@ -942,6 +942,33 @@ func (b *Bridge) SetupEventSubscriptions() {
 			cdpFrameID = b.cdpFrameIDForSession(cdpSessionID, ev.FrameID)
 		}
 
+		// If Fetch.enable specified urlPatterns for this CDP session, only pause
+		// matching requests and auto-continue the rest (Chrome semantics).
+		// Without this, a client that scopes Fetch to a single URL would have
+		// every navigation request paused forever (no Fetch.continueRequest is
+		// ever sent for non-matching URLs), stalling Page.navigate indefinitely.
+		b.fetchPatternsMu.RLock()
+		patterns := b.fetchPatterns[cdpSessionID]
+		b.fetchPatternsMu.RUnlock()
+		if len(patterns) > 0 {
+			matched := false
+			for _, p := range patterns {
+				if globMatch(p, url) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				log.Printf("[event] Browser.requestIntercepted auto-continued (no urlPattern match) requestId=%s url=%s cdpSession=%s", ev.RequestID, url, cdpSessionID)
+				if _, err := b.callJuggler("", "Browser.continueInterceptedRequest", map[string]interface{}{
+					"requestId": ev.RequestID,
+				}); err != nil {
+					log.Printf("events: failed to auto-continue intercepted request %s: %v", ev.RequestID, err)
+				}
+				return
+			}
+		}
+
 		log.Printf("[event] Browser.requestIntercepted → Fetch.requestPaused requestId=%s url=%s cdpSession=%s", ev.RequestID, url, cdpSessionID)
 
 		// Emit Network.requestWillBeSent BEFORE Fetch.requestPaused.
