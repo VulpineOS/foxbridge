@@ -10,6 +10,27 @@ import (
 	"github.com/VulpineOS/foxbridge/pkg/cdp"
 )
 
+// globMatch reports whether url matches a CDP urlPattern glob ('*' matches
+// any sequence of characters). Used to honor Fetch.enable patterns: requests
+// outside every pattern are auto-continued instead of paused.
+func globMatch(pattern, url string) bool {
+	var sb strings.Builder
+	sb.WriteString("(?i)^")
+	for _, r := range pattern {
+		if r == '*' {
+			sb.WriteString(".*")
+		} else {
+			sb.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	sb.WriteString("$")
+	re, err := regexp.Compile(sb.String())
+	if err != nil {
+		return false
+	}
+	return re.MatchString(url)
+}
+
 func (b *Bridge) handleFetch(conn *cdp.Connection, msg *cdp.Message) (json.RawMessage, *cdp.Error) {
 	switch msg.Method {
 	case "Fetch.enable":
@@ -21,36 +42,43 @@ func (b *Bridge) handleFetch(conn *cdp.Connection, msg *cdp.Message) (json.RawMe
 			json.Unmarshal(msg.Params, &params)
 		}
 
-		// Chrome semantics: remember the urlPatterns for this CDP session so the
-		// Browser.requestIntercepted handler can auto-continue requests that do not
-		// match any pattern instead of pausing every request.
-		var patterns []string
-		for _, p := range params.Patterns {
-			var entry struct {
-				URLPattern string `json:"urlPattern"`
-			}
-			json.Unmarshal(p, &entry)
-			if entry.URLPattern != "" {
-				patterns = append(patterns, entry.URLPattern)
-			}
-		}
-		if len(patterns) == 0 {
-			patterns = nil // no patterns = intercept everything (current behavior)
-		}
+		// Remember the requested URL patterns per CDP session. Requests that
+		// do NOT match any pattern are auto-continued instead of paused
+		// (Chrome semantics). A nil/empty pattern list keeps the legacy
+		// behavior: intercept everything.
 		b.fetchPatternsMu.Lock()
-		b.fetchPatterns[msg.SessionID] = patterns
+		if len(params.Patterns) == 0 {
+			b.fetchPatterns[msg.SessionID] = nil
+		} else {
+			patterns := make([]string, 0, len(params.Patterns))
+			for _, raw := range params.Patterns {
+				var p struct {
+					URLPattern string `json:"urlPattern"`
+				}
+				if err := json.Unmarshal(raw, &p); err != nil || p.URLPattern == "" {
+					continue
+				}
+				patterns = append(patterns, p.URLPattern)
+			}
+			if len(patterns) == 0 {
+				b.fetchPatterns[msg.SessionID] = nil
+			} else {
+				b.fetchPatterns[msg.SessionID] = patterns
+			}
+		}
 		b.fetchPatternsMu.Unlock()
 
 		jugglerParams := map[string]interface{}{
 			"enabled": true,
 		}
-		if msg.SessionID != "" {
-			if info, ok := b.sessions.Get(msg.SessionID); ok {
-				b.setJugglerBrowserContext(jugglerParams, info.BrowserContextID)
-			}
-		}
 
-		_, err := b.callJuggler("", "Browser.setRequestInterception", jugglerParams)
+		// Use the PAGE-level Network.setRequestInterception: Juggler only
+		// activates the per-page NetworkObserver (which emits the intercepted
+		// request events) through this method on the page session.
+		// Browser.setRequestInterception merely flips a browser-context flag
+		// and never surfaces intercepted requests — using it stalls every
+		// request with no events (verified against Camoufox 135 juggler).
+		_, err := b.callJuggler(msg.SessionID, "Network.setRequestInterception", jugglerParams)
 		if err != nil {
 			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
 		}
@@ -64,13 +92,8 @@ func (b *Bridge) handleFetch(conn *cdp.Connection, msg *cdp.Message) (json.RawMe
 		jugglerParams := map[string]interface{}{
 			"enabled": false,
 		}
-		if msg.SessionID != "" {
-			if info, ok := b.sessions.Get(msg.SessionID); ok {
-				b.setJugglerBrowserContext(jugglerParams, info.BrowserContextID)
-			}
-		}
 
-		_, err := b.callJuggler("", "Browser.setRequestInterception", jugglerParams)
+		_, err := b.callJuggler(msg.SessionID, "Network.setRequestInterception", jugglerParams)
 		if err != nil {
 			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
 		}
@@ -107,7 +130,7 @@ func (b *Bridge) handleFetch(conn *cdp.Connection, msg *cdp.Message) (json.RawMe
 			jugglerParams["headers"] = headers
 		}
 
-		_, err := b.callJuggler("", "Browser.continueInterceptedRequest", jugglerParams)
+		_, err := b.callJuggler(msg.SessionID, "Network.resumeInterceptedRequest", jugglerParams)
 		if err != nil {
 			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
 		}
@@ -149,7 +172,7 @@ func (b *Bridge) handleFetch(conn *cdp.Connection, msg *cdp.Message) (json.RawMe
 			"body":       params.Body,
 		}
 
-		_, err := b.callJuggler("", "Browser.fulfillInterceptedRequest", jugglerParams)
+		_, err := b.callJuggler(msg.SessionID, "Network.fulfillInterceptedRequest", jugglerParams)
 		if err != nil {
 			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
 		}
@@ -172,7 +195,7 @@ func (b *Bridge) handleFetch(conn *cdp.Connection, msg *cdp.Message) (json.RawMe
 			"errorCode": errorCode,
 		}
 
-		_, err := b.callJuggler("", "Browser.abortInterceptedRequest", jugglerParams)
+		_, err := b.callJuggler(msg.SessionID, "Network.abortInterceptedRequest", jugglerParams)
 		if err != nil {
 			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
 		}
@@ -279,7 +302,7 @@ func (b *Bridge) handleFetch(conn *cdp.Connection, msg *cdp.Message) (json.RawMe
 			jugglerParams["headers"] = headers
 		}
 
-		_, err := b.callJuggler("", "Browser.continueInterceptedRequest", jugglerParams)
+		_, err := b.callJuggler(msg.SessionID, "Network.resumeInterceptedRequest", jugglerParams)
 		if err != nil {
 			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
 		}
@@ -376,18 +399,4 @@ func httpStatusText(code int) string {
 	default:
 		return "OK"
 	}
-}
-
-// globMatch reports whether url matches pattern, where '*' matches any
-// sequence of characters. Matching is case-insensitive and anchored to the
-// full URL, mirroring Chrome's Fetch.enable urlPattern semantics.
-func globMatch(pattern, url string) bool {
-	re := regexp.QuoteMeta(pattern)
-	re = strings.ReplaceAll(re, `\*`, ".*")
-	re = "^" + re + "$"
-	matched, err := regexp.MatchString("(?i)"+re, url)
-	if err != nil {
-		return false
-	}
-	return matched
 }
