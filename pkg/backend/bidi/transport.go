@@ -38,17 +38,16 @@ func (t *WSTransport) Send(msg *Message) error {
 	return nil
 }
 
-// Receive reads a WebSocket text frame and unmarshals it as a BiDi message.
-func (t *WSTransport) Receive() (*Message, error) {
+// Receive reads a WebSocket text frame and returns the raw payload.
+// Decoding is left to the caller so a single malformed frame (for example a
+// BiDi error response, whose shape differs from a success response) can be
+// reported and skipped instead of tearing down the whole connection.
+func (t *WSTransport) Receive() ([]byte, error) {
 	_, data, err := t.conn.ReadMessage()
 	if err != nil {
 		return nil, fmt.Errorf("bidi read: %w", err)
 	}
-	var msg Message
-	if err := json.Unmarshal(data, &msg); err != nil {
-		return nil, fmt.Errorf("bidi unmarshal: %w", err)
-	}
-	return &msg, nil
+	return data, nil
 }
 
 // Close closes the WebSocket connection.

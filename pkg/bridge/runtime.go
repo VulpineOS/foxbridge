@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/VulpineOS/foxbridge/pkg/backend/bidi"
 	"github.com/VulpineOS/foxbridge/pkg/cdp"
 )
 
@@ -131,6 +132,15 @@ func (b *Bridge) handleRuntime(conn *cdp.Connection, msg *cdp.Message) (json.Raw
 			return nil, &cdp.Error{Code: -32602, Message: "invalid params"}
 		}
 
+		// Remember which element the client focused. Input.insertText needs
+		// it: a headless Firefox window is never focused, so real key events
+		// are dropped and the text must be inserted into the element itself.
+		if params.ObjectID != "" && strings.Contains(params.FunctionDeclaration, ".focus()") {
+			b.focusedObjectsMu.Lock()
+			b.focusedObjects[msg.SessionID] = params.ObjectID
+			b.focusedObjectsMu.Unlock()
+		}
+
 		// Map CDP contextId to Juggler executionContextId
 		execCtxID := params.UniqueContextID
 		if execCtxID == "" && params.ExecutionContextID > 0 {
@@ -159,6 +169,24 @@ func (b *Bridge) handleRuntime(conn *cdp.Connection, msg *cdp.Message) (json.Raw
 		}
 		if idx := strings.Index(funcDecl, "\n//@ sourceURL="); idx >= 0 {
 			funcDecl = funcDecl[:idx]
+		}
+
+		// Chrome-parity text reading (BiDi backend only).
+		//
+		// agent-browser reads an element's text with
+		//
+		//     function() { return this.innerText || this.textContent || ''; }
+		//
+		// Firefox's innerText omits the text of a collapsed <select>, so
+		// every dropdown label silently disappears from `get text` - unlike
+		// Chrome. Rewrite that exact declaration to use a Chrome-compatible
+		// helper.
+		//
+		// The rewrite is applied here rather than in the BiDi backend
+		// because this layer handles Runtime.callFunctionOn before the
+		// request is forwarded.
+		if b.isBiDi {
+			funcDecl = bidi.RewriteTextDeclaration(funcDecl)
 		}
 
 		// The $eval combine pattern is only needed for the Juggler backend.

@@ -377,9 +377,10 @@ func TestEmulationClearDeviceMetricsOverride(t *testing.T) {
 	if string(result) != "{}" {
 		t.Errorf("result = %s, want {}", string(result))
 	}
-	// No-op stub
-	if mb.CallCount() != 0 {
-		t.Errorf("expected 0 backend calls, got %d", mb.CallCount())
+	// Clearing device metrics resets the viewport in-page through the BiDi
+	// backend (real emulation patch), so one backend call is expected.
+	if mb.CallCount() != 1 {
+		t.Errorf("expected 1 backend call, got %d", mb.CallCount())
 	}
 }
 

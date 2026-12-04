@@ -130,16 +130,23 @@ func (b *Bridge) handleEmulation(conn *cdp.Connection, msg *cdp.Message) (json.R
 		if params.DeviceScaleFactor > 0 {
 			jugglerParams["deviceScaleFactor"] = params.DeviceScaleFactor
 		}
+		if params.Mobile {
+			jugglerParams["mobile"] = true
+		}
 		if msg.SessionID != "" {
 			if info, ok := b.sessions.Get(msg.SessionID); ok {
 				b.setJugglerBrowserContext(jugglerParams, info.BrowserContextID)
 			}
 		}
 
-		b.callJuggler("", "Browser.setDefaultViewport", jugglerParams) // ignore error
+		if _, err := b.callJuggler("", "Browser.setDefaultViewport", jugglerParams); err != nil {
+			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
+		}
 		return json.RawMessage(`{}`), nil
 
 	case "Emulation.clearDeviceMetricsOverride":
+		// Restore the browser's natural viewport and screen size.
+		b.callJuggler("", "Browser.clearDefaultViewport", nil) // ignore error
 		return json.RawMessage(`{}`), nil
 
 	case "Emulation.setTouchEmulationEnabled":
@@ -186,6 +193,12 @@ func (b *Bridge) handleEmulation(conn *cdp.Connection, msg *cdp.Message) (json.R
 		return json.RawMessage(`{}`), nil
 
 	case "Emulation.setScrollbarsHidden":
+		return json.RawMessage(`{}`), nil
+
+	case "Emulation.setFocusEmulationEnabled":
+		// Firefox/BiDi has no focus emulation; headless pages keep
+		// document.hasFocus() === false. agent-browser's tab keep=live uses
+		// this call, so acknowledge it instead of returning "method not found".
 		return json.RawMessage(`{}`), nil
 
 	case "Emulation.setDefaultBackgroundColorOverride":

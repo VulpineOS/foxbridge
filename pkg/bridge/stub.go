@@ -96,6 +96,20 @@ func (b *Bridge) handleStub(conn *cdp.Connection, msg *cdp.Message) (json.RawMes
 		return json.RawMessage(`{}`), nil
 	}
 
+	// Browser.setContentsSize is an experimental CDP method agent-browser
+	// calls after Emulation.setDeviceMetricsOverride. Firefox sizes the
+	// viewport itself through BiDi, so accept it as a no-op. Returning an
+	// error here makes agent-browser's daemon drop the response to the whole
+	// viewport command.
+	if method == "Browser.setContentsSize" {
+		return json.RawMessage(`{}`), nil
+	}
+
+	// Browser.clearDefaultViewport - restore the natural viewport.
+	if method == "Browser.clearDefaultViewport" {
+		return json.RawMessage(`{}`), nil
+	}
+
 	// Browser.setDownloadBehavior — Playwright sends this on connectOverCDP.
 	// We currently treat download behavior as a no-op at the browser domain.
 	if method == "Browser.setDownloadBehavior" {
