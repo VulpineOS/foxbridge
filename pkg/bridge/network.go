@@ -43,6 +43,15 @@ func (b *Bridge) handleNetwork(conn *cdp.Connection, msg *cdp.Message) (json.Raw
 		}
 		return json.RawMessage(`{}`), nil
 
+	case "Network.getAllCookies":
+		// agent-browser state save/read uses this to capture every cookie.
+		// BiDi exposes cookies through Browser.getCookies without a URL filter.
+		result, err := b.callJuggler("", "Browser.getCookies", map[string]interface{}{})
+		if err != nil {
+			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
+		}
+		return result, nil
+
 	case "Network.getCookies":
 		var params struct {
 			URLs []string `json:"urls"`

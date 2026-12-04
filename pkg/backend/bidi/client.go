@@ -330,6 +330,8 @@ func (c *Client) callWithContext(ctx context.Context, sessionID, method string, 
 		return c.handlePageBringToFront(ctx, sessionID)
 	case "Page.dispatchMouseEvent":
 		return c.handleDispatchMouseEvent(ctx, sessionID, params)
+	case "Page.dispatchTouchEvent":
+		return c.handleDispatchTouchEvent(ctx, sessionID, params)
 	case "Page.dispatchKeyEvent":
 		return c.handleDispatchKeyEvent(ctx, sessionID, params)
 	case "Page.insertText":
@@ -763,6 +765,45 @@ func headerPairsFromRaw(raw json.RawMessage) ([]headerPair, error) {
 		return nil, err
 	}
 	return pairs, nil
+}
+
+func (c *Client) handleDispatchTouchEvent(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
+	bidiCtx := c.resolveContext(sessionID)
+	c.ensureContextActive(ctx, bidiCtx)
+	var p struct {
+		Type        string `json:"type"`
+		TouchPoints []struct {
+			X float64 `json:"x"`
+			Y float64 `json:"y"`
+		} `json:"touchPoints"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, err
+	}
+	actions := []interface{}{}
+	for _, tp := range p.TouchPoints {
+		switch p.Type {
+		case "touchStart":
+			actions = append(actions,
+				map[string]interface{}{"type": "pointerMove", "x": int(tp.X), "y": int(tp.Y)},
+				map[string]interface{}{"type": "pointerDown", "button": 0},
+			)
+		case "touchMove":
+			actions = append(actions, map[string]interface{}{"type": "pointerMove", "x": int(tp.X), "y": int(tp.Y)})
+		case "touchEnd", "touchCancel":
+			actions = append(actions, map[string]interface{}{"type": "pointerUp", "button": 0})
+		}
+	}
+	bidiParams, _ := json.Marshal(map[string]interface{}{
+		"context": bidiCtx,
+		"actions": []map[string]interface{}{{
+			"type":       "pointer",
+			"id":         "touch",
+			"parameters": map[string]string{"pointerType": "touch"},
+			"actions":    actions,
+		}},
+	})
+	return c.sendBiDi(ctx, "input.performActions", bidiParams)
 }
 
 func (c *Client) handleSetExtraHTTPHeaders(ctx context.Context, sessionID string, params json.RawMessage) (json.RawMessage, error) {
