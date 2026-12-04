@@ -145,9 +145,18 @@ func (b *Bridge) handleInput(conn *cdp.Connection, msg *cdp.Message) (json.RawMe
 			return nil, &cdp.Error{Code: -32602, Message: "invalid params"}
 		}
 
-		_, err := b.callJuggler(msg.SessionID, "Page.insertText", map[string]string{
-			"text": params.Text,
-		})
+		// Pass the element the client focused so the backend can insert the
+		// text into it directly when key events cannot be delivered.
+		b.focusedObjectsMu.RLock()
+		focused := b.focusedObjects[msg.SessionID]
+		b.focusedObjectsMu.RUnlock()
+
+		payload := map[string]string{"text": params.Text}
+		if focused != "" {
+			payload["objectId"] = focused
+		}
+
+		_, err := b.callJuggler(msg.SessionID, "Page.insertText", payload)
 		if err != nil {
 			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
 		}

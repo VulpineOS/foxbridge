@@ -3,6 +3,8 @@ package bridge
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/VulpineOS/foxbridge/pkg/cdp"
 )
@@ -168,13 +170,39 @@ func (b *Bridge) handleNetwork(conn *cdp.Connection, msg *cdp.Message) (json.Raw
 			return nil, &cdp.Error{Code: -32602, Message: "invalid params"}
 		}
 
-		result, err := b.callJuggler("", "Browser.getResponseBody", map[string]string{
-			"requestId": params.RequestID,
+		// WebDriver BiDi exposes network events but no response body, and
+		// Firefox has no Browser.getResponseBody. Re-fetch only safe GETs;
+		// replaying a write here would be a side effect. This gives flow
+		// capture the first-party JSON body it needs for flow save/run.
+		b.requestMetaMu.RLock()
+		meta, known := b.requestMeta[params.RequestID]
+		b.requestMetaMu.RUnlock()
+		if !known || meta.Method != "GET" || !strings.HasPrefix(meta.URL, "http") {
+			return marshalResult(map[string]interface{}{"body": "", "base64Encoded": false})
+		}
+		expr := fmt.Sprintf(`(async function(){
+			try {
+				var r = await fetch(%s, {credentials:'include'});
+				return await r.text();
+			} catch (e) { return ''; }
+		})()`, strconv.Quote(meta.URL))
+		result, err := b.callJuggler(msg.SessionID, "Runtime.evaluate", map[string]interface{}{
+			"expression":    expr,
+			"awaitPromise":  true,
+			"returnByValue": true,
 		})
 		if err != nil {
-			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
+			return marshalResult(map[string]interface{}{"body": "", "base64Encoded": false})
 		}
-		return result, nil
+		var evaluated struct {
+			Result struct {
+				Value string `json:"value"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(result, &evaluated); err != nil || evaluated.Result.Value == "" {
+			return marshalResult(map[string]interface{}{"body": "", "base64Encoded": false})
+		}
+		return marshalResult(map[string]interface{}{"body": evaluated.Result.Value, "base64Encoded": false})
 
 	default:
 		return nil, &cdp.Error{Code: -32601, Message: fmt.Sprintf("method not found: %s", msg.Method)}

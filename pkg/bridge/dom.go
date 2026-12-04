@@ -7,6 +7,57 @@ import (
 	"github.com/VulpineOS/foxbridge/pkg/cdp"
 )
 
+// resolveBackendNode turns a backendNodeId that the accessibility tree
+// handed out into a live object handle, using the registry the AX script
+// keeps in the page (window.__abAxRegistry).
+func (b *Bridge) resolveBackendNode(sessionID string, backendNodeID int) (string, error) {
+	if backendNodeID <= 0 {
+		return "", fmt.Errorf("no backendNodeId")
+	}
+	expr := fmt.Sprintf(
+		"(function(){ var r = window.__abAxRegistry; if (r && r.nodes[%d]) return r.nodes[%d]; return null; })()",
+		backendNodeID, backendNodeID)
+
+	evalParams := map[string]interface{}{
+		"expression":    expr,
+		"returnByValue": false,
+	}
+	if execCtx := b.latestContextForSession(sessionID); execCtx != "" {
+		evalParams["executionContextId"] = execCtx
+	}
+	result, err := b.callJuggler(sessionID, "Runtime.evaluate", evalParams)
+	if err != nil {
+		return "", err
+	}
+	var evalResult struct {
+		Result struct {
+			ObjectID string `json:"objectId"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(result, &evalResult); err != nil {
+		return "", err
+	}
+	return evalResult.Result.ObjectID, nil
+}
+
+// objectIDForBackendNode resolves a backendNodeId handed out by describeNode
+// or the accessibility tree back to the live object the bridge already knows.
+func (b *Bridge) objectIDForBackendNode(sessionID string, backendNodeID int) string {
+	if backendNodeID <= 0 {
+		return ""
+	}
+	b.nodeObjectsMu.RLock()
+	objectID := b.nodeObjects[backendNodeID]
+	b.nodeObjectsMu.RUnlock()
+	if objectID != "" {
+		return objectID
+	}
+	if id, err := b.resolveBackendNode(sessionID, backendNodeID); err == nil {
+		return id
+	}
+	return ""
+}
+
 func (b *Bridge) handleDOM(conn *cdp.Connection, msg *cdp.Message) (json.RawMessage, *cdp.Error) {
 	switch msg.Method {
 	case "DOM.enable", "DOM.disable":
@@ -381,6 +432,15 @@ func (b *Bridge) handleDOM(conn *cdp.Connection, msg *cdp.Message) (json.RawMess
 		storedObjectID := b.nodeObjects[params.BackendNodeID]
 		b.nodeObjectsMu.RUnlock()
 
+		if storedObjectID == "" && params.BackendNodeID > 0 {
+			// The accessibility tree hands out backendNodeIds; resolve them
+			// through the page-side registry so an element ref (@e1) points
+			// at the right node.
+			if id, err := b.resolveBackendNode(msg.SessionID, params.BackendNodeID); err == nil && id != "" {
+				storedObjectID = id
+			}
+		}
+
 		if storedObjectID != "" {
 			return marshalResult(map[string]interface{}{
 				"object": map[string]interface{}{
@@ -391,10 +451,18 @@ func (b *Bridge) handleDOM(conn *cdp.Connection, msg *cdp.Message) (json.RawMess
 			})
 		}
 
-		// No stored objectId — evaluate document as fallback
+		// No stored objectId — resolve through the page-side registry that
+		// the accessibility tree populated (each AX node carries a
+		// backendNodeId that maps back to a live element). Only then fall
+		// back to the document itself.
 		expr := "document"
 		if params.NodeID == 2 || params.BackendNodeID == 2 {
 			expr = "document.documentElement"
+		}
+		if params.BackendNodeID > 0 {
+			expr = fmt.Sprintf(
+				"(function(){ var r = window.__abAxRegistry; if (r && r.nodes[%d]) return r.nodes[%d]; return %s; })()",
+				params.BackendNodeID, params.BackendNodeID, expr)
 		}
 
 		execCtx := b.latestContextForSession(msg.SessionID)
@@ -433,6 +501,63 @@ func (b *Bridge) handleDOM(conn *cdp.Connection, msg *cdp.Message) (json.RawMess
 			},
 		})
 
+	case "DOM.getNodeForLocation":
+		// agent-browser 0.45+ hit-tests the element at the click point before
+		// dispatching an Input event. Register the hit element in the same
+		// registry the accessibility tree uses so DOM.resolveNode can find it.
+		var params struct {
+			X float64 `json:"x"`
+			Y float64 `json:"y"`
+		}
+		if msg.Params != nil {
+			json.Unmarshal(msg.Params, &params)
+		}
+		expr := fmt.Sprintf(`(function(){
+			if (!window.__abAxRegistry) window.__abAxRegistry = {next:1, nodes:{}};
+			var r = window.__abAxRegistry;
+			var el = document.elementFromPoint(%f, %f);
+			if (!el) return 0;
+			// Reuse the id the AX tree already gave this exact element, then an
+			// ancestor, so the hit test reports the clicked ref's backendNodeId.
+			for (var k in r.nodes) {
+				if (r.nodes[k] === el) return parseInt(k, 10);
+			}
+			for (var k in r.nodes) {
+				var n = r.nodes[k];
+				if (n && n.contains && n.contains(el)) return parseInt(k, 10);
+			}
+			var id = r.next++;
+			r.nodes[id] = el;
+			return id;
+		})()`, params.X, params.Y)
+		result, err := b.callJuggler(msg.SessionID, "Runtime.evaluate", map[string]interface{}{
+			"expression":    expr,
+			"returnByValue": true,
+		})
+		if err != nil {
+			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
+		}
+		var evaluated struct {
+			Result struct {
+				Value int `json:"value"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(result, &evaluated); err != nil || evaluated.Result.Value <= 0 {
+			return nil, &cdp.Error{Code: -32000, Message: "no node at location"}
+		}
+		frameID := ""
+		if info, ok := b.sessions.Get(msg.SessionID); ok {
+			frameID = b.cdpFrameIDForSession(msg.SessionID, info.FrameID)
+		}
+		if frameID == "" {
+			frameID = "main"
+		}
+		return marshalResult(map[string]interface{}{
+			"nodeId":        evaluated.Result.Value,
+			"backendNodeId": evaluated.Result.Value,
+			"frameId":       frameID,
+		})
+
 	case "DOM.getBoxModel":
 		var params struct {
 			NodeID        int    `json:"nodeId"`
@@ -444,14 +569,18 @@ func (b *Bridge) handleDOM(conn *cdp.Connection, msg *cdp.Message) (json.RawMess
 		}
 
 		// If we have an objectId, get bounding rect via callFunction
-		if params.ObjectID != "" {
+		objectID := params.ObjectID
+		if objectID == "" {
+			objectID = b.objectIDForBackendNode(msg.SessionID, params.BackendNodeID)
+		}
+		if objectID != "" {
 			expr := `function() {
 				var r = this.getBoundingClientRect();
 				return JSON.stringify({x: r.x, y: r.y, w: r.width, h: r.height});
 			}`
 			result, err := b.callJuggler(msg.SessionID, "Runtime.callFunction", map[string]interface{}{
 				"functionDeclaration": expr,
-				"objectId":            params.ObjectID,
+				"objectId":            objectID,
 				"returnByValue":       true,
 			})
 			if err == nil {
@@ -591,14 +720,18 @@ func (b *Bridge) handleDOM(conn *cdp.Connection, msg *cdp.Message) (json.RawMess
 			json.Unmarshal(msg.Params, &params)
 		}
 
-		if params.ObjectID != "" {
+		objectID := params.ObjectID
+		if objectID == "" {
+			objectID = b.objectIDForBackendNode(msg.SessionID, params.BackendNodeID)
+		}
+		if objectID != "" {
 			expr := `function() {
 				var r = this.getBoundingClientRect();
 				return JSON.stringify([r.x, r.y, r.x + r.width, r.y, r.x + r.width, r.y + r.height, r.x, r.y + r.height]);
 			}`
 			result, err := b.callJuggler(msg.SessionID, "Runtime.callFunction", map[string]interface{}{
 				"functionDeclaration": expr,
-				"objectId":            params.ObjectID,
+				"objectId":            objectID,
 				"returnByValue":       true,
 			})
 			if err == nil {

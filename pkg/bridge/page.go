@@ -15,6 +15,40 @@ func (b *Bridge) handlePage(conn *cdp.Connection, msg *cdp.Message) (json.RawMes
 		// No-op — Juggler always emits lifecycle events.
 		return json.RawMessage(`{}`), nil
 
+	case "Page.setWebLifecycleState":
+		// BiDi cannot freeze a page. Emulate the one observable agent-browser
+		// checks before accepting keep=frozen: document.visibilityState.
+		var params struct {
+			State string `json:"state"`
+		}
+		if msg.Params != nil {
+			json.Unmarshal(msg.Params, &params)
+		}
+		frozen := params.State == "frozen"
+		expr := fmt.Sprintf(`(function(){
+			var d = document;
+			if (!d.__abOrigVisibility) {
+				var own = Object.getOwnPropertyDescriptor(d, 'visibilityState');
+				var proto = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
+				d.__abOrigVisibility = own || proto;
+			}
+			if (%t) {
+				Object.defineProperty(d, 'visibilityState', {configurable:true, get:function(){return 'hidden';}});
+			} else if (d.__abOrigVisibility) {
+				Object.defineProperty(d, 'visibilityState', d.__abOrigVisibility);
+			} else {
+				delete d.visibilityState;
+			}
+			return true;
+		})()`, frozen)
+		if _, err := b.callJuggler(msg.SessionID, "Runtime.evaluate", map[string]interface{}{
+			"expression":    expr,
+			"returnByValue": true,
+		}); err != nil {
+			return nil, &cdp.Error{Code: -32000, Message: err.Error()}
+		}
+		return json.RawMessage(`{}`), nil
+
 	case "Page.navigate":
 		var params struct {
 			URL            string `json:"url"`

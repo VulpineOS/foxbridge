@@ -12,6 +12,14 @@ import (
 
 const syntheticDefaultBrowserContextID = "vulpine-default-context"
 
+// requestMeta is the identity of a request seen on the wire. BiDi does not
+// expose response bodies, so Network.getResponseBody re-fetches safe GETs.
+type requestMeta struct {
+	Method       string
+	URL          string
+	IsNavigation bool
+}
+
 // Bridge translates CDP messages to Juggler protocol calls.
 type Bridge struct {
 	backend    backend.Backend
@@ -35,6 +43,12 @@ type Bridge struct {
 	// nodeObjects maps backendNodeId → objectId for DOM.describeNode/resolveNode round-trips
 	nodeObjectsMu sync.RWMutex
 	nodeObjects   map[int]string // backendNodeId → objectId
+	// focusedObjects maps a CDP session to the objectId of the element the
+	// client last focused. Input.insertText needs it: Firefox only delivers
+	// key events to a focused window, and a headless window is not focused,
+	// so the text has to be inserted into the element directly.
+	focusedObjectsMu sync.RWMutex
+	focusedObjects   map[string]string // sessionID → objectId
 	// lastQuerySelector tracks the last intercepted CSS selector per session
 	// so we can combine querySelector + userFn into a single evaluate for $eval
 	lastQueryMu    sync.RWMutex
@@ -44,6 +58,9 @@ type Bridge struct {
 	// lastDialogID tracks the last dialog ID per CDP session for handleDialog
 	lastDialogMu sync.Mutex
 	lastDialog   map[string]string // cdpSessionID → dialogId
+	// requestMeta maps CDP request ids to method+url for getResponseBody.
+	requestMetaMu sync.RWMutex
+	requestMeta   map[string]requestMeta
 	// pdfStreams stores PDF data for IO.read streaming
 	pdfStreamsMu sync.Mutex
 	pdfStreams   map[string]string // streamHandle → base64 data
@@ -91,10 +108,12 @@ func New(b backend.Backend, sessions *cdp.SessionManager, server *cdp.Server, is
 		latestCtx:            make(map[string]string),
 		isolatedWorlds:       make(map[string][]isolatedWorldInfo),
 		nodeObjects:          make(map[int]string),
+		focusedObjects:       make(map[string]string),
 		lastQuery:            make(map[string]string),
 		lastQueryAll:         make(map[string]bool),
 		lastQuerySkips:       make(map[string]int),
 		lastDialog:           make(map[string]string),
+		requestMeta:          make(map[string]requestMeta),
 		pdfStreams:           make(map[string]string),
 		pendingContextClear:  make(map[string]bool),
 		deterministicApplied: make(map[string]bool),
@@ -133,6 +152,8 @@ func (b *Bridge) HandleMessage(conn *cdp.Connection, msg *cdp.Message) {
 		result, cdpErr = b.handlePerformance(conn, msg)
 	case strings.HasPrefix(method, "IO."):
 		result, cdpErr = b.handleIO(conn, msg)
+	case strings.HasPrefix(method, "Tracing."):
+		result, cdpErr = b.handleTracing(conn, msg)
 	case strings.HasPrefix(method, "CSS."):
 		result, cdpErr = b.handleCSS(conn, msg)
 	case strings.HasPrefix(method, "DOMStorage."):
@@ -254,10 +275,19 @@ func (b *Bridge) jugglerFrameIDForSession(cdpSessionID, frameID string) string {
 	if !ok {
 		return frameID
 	}
-	if info.Type == "page" && info.FrameID != "" && info.TargetID != "" && frameID == info.TargetID {
+	if info.Type != "page" || info.FrameID == "" {
+		return frameID
+	}
+	if frameID == info.TargetID || frameID == "main" {
 		return info.FrameID
 	}
-	return frameID
+	// The client may be holding a frame id that no longer exists (the tab was
+	// replaced, or the page navigated while a command was in flight). Chrome
+	// resolves a stale frame id to the live one instead of failing the whole
+	// command with "no such frame"; do the same. Only the main frame is
+	// tracked per session, so this deliberately redirects unknown frame ids
+	// (typically stale ones) to it.
+	return info.FrameID
 }
 
 // emitEvent sends a CDP event to all connected clients.

@@ -451,11 +451,12 @@ func TestNetworkEmulateNetworkConditions(t *testing.T) {
 func TestNetworkGetResponseBody(t *testing.T) {
 	b, mb := newTestBridge()
 
+	// BiDi has no Browser.getResponseBody: a known GET is re-fetched in-page.
+	b.requestMeta["req-net-1"] = requestMeta{Method: "GET", URL: "http://127.0.0.1/data.json"}
 	resp, _ := json.Marshal(map[string]interface{}{
-		"body":          "SGVsbG8=",
-		"base64Encoded": true,
+		"result": map[string]interface{}{"value": `{"ok":true}`},
 	})
-	mb.SetResponse("", "Browser.getResponseBody", resp, nil)
+	mb.SetResponse("", "Runtime.evaluate", resp, nil)
 
 	msg := &cdp.Message{
 		ID:     1,
@@ -469,13 +470,35 @@ func TestNetworkGetResponseBody(t *testing.T) {
 	}
 
 	last, _ := mb.LastCall()
-	if last.Method != "Browser.getResponseBody" {
-		t.Errorf("method = %q, want Browser.getResponseBody", last.Method)
+	if last.Method != "Runtime.evaluate" {
+		t.Errorf("method = %q, want Runtime.evaluate", last.Method)
 	}
 
-	// Result is passed through directly
-	if result == nil {
-		t.Fatal("expected non-nil result")
+	var decoded struct {
+		Body          string `json:"body"`
+		Base64Encoded bool   `json:"base64Encoded"`
+	}
+	if err := json.Unmarshal(result, &decoded); err != nil {
+		t.Fatalf("decode result: %v", err)
+	}
+	if decoded.Body != `{"ok":true}` || decoded.Base64Encoded {
+		t.Fatalf("unexpected body: %+v", decoded)
+	}
+}
+
+func TestNetworkGetResponseBody_UnknownRequest(t *testing.T) {
+	b, _ := newTestBridge()
+	msg := &cdp.Message{
+		ID:     1,
+		Method: "Network.getResponseBody",
+		Params: json.RawMessage(`{"requestId":"unknown"}`),
+	}
+	result, cdpErr := b.handleNetwork(nil, msg)
+	if cdpErr != nil {
+		t.Fatalf("unexpected error: %s", cdpErr.Message)
+	}
+	if string(result) != `{"base64Encoded":false,"body":""}` {
+		t.Fatalf("result = %s", string(result))
 	}
 }
 

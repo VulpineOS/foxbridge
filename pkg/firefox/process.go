@@ -2,10 +2,13 @@ package firefox
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,7 +38,12 @@ type Process struct {
 	bidiPort  int
 	startedAt time.Time
 	waited    bool
-	mu        sync.Mutex
+	// browserPID is the PID of the process that actually owns the browser
+	// window. On Windows the binary we spawn is a launcher stub that
+	// re-executes the real browser as a child process and then exits, so
+	// cmd.Process.Pid is NOT the browser. browserPID points at the real one.
+	browserPID int
+	mu         sync.Mutex
 }
 
 // New creates a new Process instance without starting it.
@@ -135,6 +143,68 @@ func (p *Process) Start(cfg Config) error {
 	return nil
 }
 
+// ResolveBrowserPID finds the PID of the process that actually owns the
+// browser and records it, so PID() and Stop() act on the real browser.
+//
+// On Windows the spawned process is a launcher stub that exits as soon as
+// the real browser has re-executed itself, so the spawned PID is useless.
+// The owner of the BiDi listening socket is the real browser.
+//
+// Call this once the BiDi port is up (the port is only bound after the
+// browser has started listening).
+func (p *Process) ResolveBrowserPID() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.browserPID > 0 {
+		return p.browserPID
+	}
+	spawned := 0
+	if p.cmd != nil && p.cmd.Process != nil {
+		spawned = p.cmd.Process.Pid
+	}
+	if pid := findBrowserPID(p.bidiPort, spawned); pid > 0 {
+		p.browserPID = pid
+		return pid
+	}
+	return 0
+}
+
+// findBrowserPID returns the PID of the process listening on the BiDi port,
+// which is the real browser process. On Windows the process we spawned is a
+// short-lived launcher stub, so its PID is useless for identification.
+//
+// It returns 0 if the port owner cannot be determined.
+func findBrowserPID(bidiPort int, spawnedPID int) int {
+	port := fmt.Sprintf(":%d", bidiPort)
+
+	// netstat lists the owning PID for every listening socket.
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("netstat", "-ano").Output()
+		if err == nil {
+			for _, line := range strings.Split(string(out), "\n") {
+				if !strings.Contains(line, "LISTENING") {
+					continue
+				}
+				fields := strings.Fields(line)
+				// Proto  LocalAddress  ForeignAddress  State  PID
+				if len(fields) < 5 {
+					continue
+				}
+				if !strings.HasSuffix(fields[1], port) {
+					continue
+				}
+				if pid, err := strconv.Atoi(fields[len(fields)-1]); err == nil && pid > 0 {
+					return pid
+				}
+			}
+		}
+		return 0
+	}
+
+	// On Unix the spawned process IS the browser.
+	return spawnedPID
+}
+
 // Client returns the Juggler backend.
 func (p *Process) Client() backend.Backend {
 	p.mu.Lock()
@@ -146,6 +216,9 @@ func (p *Process) Client() backend.Backend {
 func (p *Process) PID() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.browserPID > 0 {
+		return p.browserPID
+	}
 	if p.cmd != nil && p.cmd.Process != nil {
 		return p.cmd.Process.Pid
 	}
@@ -180,6 +253,16 @@ func (p *Process) Stop() error {
 		p.client = nil
 	}
 
+	// Kill the real browser. On Windows the process we spawned is already
+	// gone (it is a launcher stub), so killing cmd.Process would leave the
+	// actual browser running.
+	if p.browserPID > 0 {
+		if err := killProcessTree(p.browserPID); err != nil {
+			log.Printf("failed to stop browser (pid %d): %v", p.browserPID, err)
+		}
+		p.browserPID = 0
+	}
+
 	if p.cmd != nil && p.cmd.Process != nil && !p.waited {
 		done := make(chan error, 1)
 		go func() { done <- p.cmd.Wait() }()
@@ -194,6 +277,14 @@ func (p *Process) Stop() error {
 	}
 
 	return nil
+}
+
+// killProcessTree terminates a process and all of its children.
+func killProcessTree(pid int) error {
+	if runtime.GOOS == "windows" {
+		return exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
+	}
+	return exec.Command("kill", "-TERM", strconv.Itoa(pid)).Run()
 }
 
 // Wait blocks until the Firefox process exits.

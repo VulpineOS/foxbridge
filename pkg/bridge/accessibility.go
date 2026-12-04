@@ -65,6 +65,15 @@ func appendAXNode(raw map[string]json.RawMessage, nodes *[]map[string]interface{
 		node["role"] = axValue("role", normalizeAXRole(role))
 	}
 	node["name"] = axValue("computedString", stringAXField(raw, "name"))
+	// Chromium's AX nodes carry backendDOMNodeId, which is how clients
+	// resolve an element ref (@e1) back to a DOM node. Without it a
+	// snapshot produces refs that cannot be used.
+	if rawID, ok := raw["backendNodeId"]; ok {
+		var n int
+		if err := json.Unmarshal(rawID, &n); err == nil {
+			node["backendDOMNodeId"] = n
+		}
+	}
 	if value, ok := rawAXValue(raw, "value"); ok {
 		node["value"] = value
 	}

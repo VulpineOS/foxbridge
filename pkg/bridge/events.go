@@ -667,6 +667,10 @@ func (b *Bridge) SetupEventSubscriptions() {
 		cdpSessionID := b.resolveCDPSession(jugglerSessionID)
 		cdpFrameID := b.cdpFrameIDForJugglerSession(jugglerSessionID, ev.FrameID)
 
+		b.requestMetaMu.Lock()
+		b.requestMeta[ev.RequestID] = requestMeta{Method: ev.Method, URL: ev.URL, IsNavigation: ev.IsNavigation}
+		b.requestMetaMu.Unlock()
+
 		cdpHeaders := map[string]string{}
 		for k, v := range ev.Headers {
 			cdpHeaders[k] = v
@@ -687,7 +691,9 @@ func (b *Bridge) SetupEventSubscriptions() {
 		if isWebSocket {
 			resourceType = "WebSocket"
 		} else if !ev.IsNavigation {
-			resourceType = "Other"
+			// Fetch/XHR is what agent-browser's flow recorder classifies as a
+			// first-party JSON API. "Other" would make flow save skip it.
+			resourceType = "Fetch"
 		}
 
 		b.emitEvent("Network.requestWillBeSent", map[string]interface{}{
@@ -730,17 +736,33 @@ func (b *Bridge) SetupEventSubscriptions() {
 		cdpSessionID := b.resolveCDPSession(jugglerSessionID)
 		cdpFrameID := b.cdpFrameIDForJugglerSession(jugglerSessionID, ev.FrameID)
 
+		// BiDi reports no mimeType and no resource type: derive both from the
+		// Content-Type header and the stored request identity so agent-browser
+		// recognises a first-party JSON API response for flow capture/HAR.
+		mimeType := ""
+		for k, v := range ev.Headers {
+			if strings.EqualFold(k, "content-type") {
+				mimeType = strings.TrimSpace(strings.Split(v, ";")[0])
+			}
+		}
+		resourceType := "Fetch"
+		b.requestMetaMu.RLock()
+		if meta, ok := b.requestMeta[ev.RequestID]; ok && meta.IsNavigation {
+			resourceType = "Document"
+		}
+		b.requestMetaMu.RUnlock()
+
 		b.emitEvent("Network.responseReceived", map[string]interface{}{
 			"requestId": ev.RequestID,
 			"loaderId":  ev.RequestID,
 			"timestamp": 0,
-			"type":      "Document",
+			"type":      resourceType,
 			"response": map[string]interface{}{
 				"url":               ev.URL,
 				"status":            ev.Status,
 				"statusText":        ev.StatusText,
 				"headers":           ev.Headers,
-				"mimeType":          "",
+				"mimeType":          mimeType,
 				"connectionReused":  false,
 				"connectionId":      0,
 				"encodedDataLength": 0,
@@ -852,6 +874,15 @@ func (b *Bridge) SetupEventSubscriptions() {
 			"guid":  ev.UUID,
 			"state": state,
 		}, "")
+	})
+
+	// Tracing events, used by agent-browser's trace/profiler commands. The
+	// BiDi backend emits these when tracing is active.
+	b.backend.Subscribe("Tracing.dataCollected", func(sessionID string, params json.RawMessage) {
+		b.emitEventRaw("Tracing.dataCollected", params, b.resolveCDPSession(sessionID))
+	})
+	b.backend.Subscribe("Tracing.tracingComplete", func(sessionID string, params json.RawMessage) {
+		b.emitEventRaw("Tracing.tracingComplete", params, b.resolveCDPSession(sessionID))
 	})
 
 	// Screencast frame events

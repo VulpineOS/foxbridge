@@ -84,8 +84,10 @@ func TestJugglerFrameIDForSession_MainFrameUsesStoredFrameID(t *testing.T) {
 	if got := b.jugglerFrameIDForSession("page-s1", "target-1"); got != "mainframe-1" {
 		t.Fatalf("jugglerFrameIDForSession(main frame) = %q, want mainframe-1", got)
 	}
-	if got := b.jugglerFrameIDForSession("page-s1", "child-frame-1"); got != "child-frame-1" {
-		t.Fatalf("jugglerFrameIDForSession(child frame) = %q, want child-frame-1", got)
+	// Stale/unknown frame ids resolve to the session's live main frame, the
+	// way Chrome does, instead of failing commands with "no such frame".
+	if got := b.jugglerFrameIDForSession("page-s1", "child-frame-1"); got != "mainframe-1" {
+		t.Fatalf("jugglerFrameIDForSession(child frame) = %q, want mainframe-1", got)
 	}
 }
 
